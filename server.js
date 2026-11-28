@@ -40,33 +40,56 @@ app.get('/', (req, res) => {
       <div id="ok" class="ok"></div>
     </div>
     <script>
-    // دالة لجمع أقصى قدر من البصمات
-    function getDeepFingerprint() {
+    async function getDeepFingerprint() {
+      const screenStr = screen.width + 'x' + screen.height + '@' + window.devicePixelRatio + 'x';
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const lang = navigator.language;
+      const ua = navigator.userAgent;
+
       let gpu = 'Unknown';
       try {
-        const canvas = document.createElement('canvas');
-        const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
-        if (gl) {
-          const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
-          if (debugInfo) gpu = gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL);
-        }
-      } catch (e) {}
+        const gl = document.createElement('canvas').getContext('webgl');
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        if (ext) gpu = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
+      } catch(e) {}
 
-      const canvasFp = document.createElement('canvas');
-      canvasFp.width = 200; canvasFp.height = 40;
-      const ctx = canvasFp.getContext('2d');
+      const c = document.createElement('canvas');
+      c.width = 200; c.height = 40;
+      const ctx = c.getContext('2d');
       ctx.textBaseline = 'top'; ctx.font = '14px Arial';
       ctx.fillStyle = '#f60'; ctx.fillRect(125, 1, 62, 20);
       ctx.fillStyle = '#069'; ctx.fillText('Fingerprint!', 2, 15);
-      const canvasHash = canvasFp.toDataURL().slice(-100);
+      const canvasHash = c.toDataURL().slice(-120);
+
+      let exactModel = null, platform = null, platformVersion = null;
+      if (navigator.userAgentData) {
+        try {
+          const data = await navigator.userAgentData.getHighEntropyValues(['model', 'platform', 'platformVersion']);
+          exactModel = data.model || null;
+          platform = data.platform || null;
+          platformVersion = data.platformVersion || null;
+        } catch(e) {}
+      }
+
+      const iPhoneMap = {
+        '390x844@3x': 'iPhone 12/13/14',
+        '393x852@3x': 'iPhone 14 Pro/15/15 Pro',
+        '428x926@3x': 'iPhone 12/13 Pro Max',
+        '430x932@3x': 'iPhone 14 Pro Max/15 Pro Max/15 Plus',
+        '375x812@3x': 'iPhone X/XS/11 Pro',
+        '414x896@2x': 'iPhone XR/11',
+        '414x896@3x': 'iPhone XS Max/11 Pro Max',
+        '375x667@2x': 'iPhone 6/7/8/SE'
+      };
+      let inferredDevice = null;
+      const resKey = screen.width + 'x' + screen.height + '@' + window.devicePixelRatio + 'x';
+      if (iPhoneMap[resKey]) inferredDevice = iPhoneMap[resKey];
 
       return {
-        screen: screen.width + 'x' + screen.height + ' @' + window.devicePixelRatio + 'x',
-        gpu: gpu,
-        cores: navigator.hardwareConcurrency || 0,
-        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        lang: navigator.language,
-        canvas: canvasHash
+        screen: screenStr, gpu: gpu, cores: navigator.hardwareConcurrency || 0,
+        memory: navigator.deviceMemory || 'unsupported', touch: navigator.maxTouchPoints,
+        timezone: tz, lang: lang, ua: ua, canvas: canvasHash,
+        exact_model: exactModel, platform: platform, platform_version: platformVersion, inferred: inferredDevice
       };
     }
 
@@ -75,9 +98,7 @@ app.get('/', (req, res) => {
       if (!msg) return;
       const btn = document.getElementById('btn');
       btn.disabled = true; btn.innerText = 'جاري الإرسال...';
-      
-      const fingerprint = getDeepFingerprint();
-
+      const fingerprint = await getDeepFingerprint();
       try {
         await fetch('/api/send', {
           method: 'POST',
@@ -88,7 +109,6 @@ app.get('/', (req, res) => {
         document.getElementById('msg').value = '';
       } catch (e) {
         document.getElementById('ok').innerText = 'حدث خطأ، حاول مرة أخرى.';
-        document.getElementById('ok').style.color = '#e63946';
       }
       btn.disabled = false; btn.innerText = 'إرسال';
     }
@@ -106,31 +126,25 @@ app.post('/api/send', async (req, res) => {
   const { message, fingerprint } = req.body;
   if (!message) return res.status(400).json({ error: 'Message required' });
 
-  // Extract IP
   let rawIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '';
   let ip = rawIp.split(',')[0].trim();
   if (ip.startsWith('::ffff:')) ip = ip.substring(7);
 
-  // Lookup Geo
   let geo = { country: 'Unknown', city: 'Unknown', isp: 'Unknown' };
   try {
-    const { data } = await axios.get('https://ipapi.co/' + ip + '/json/', { timeout: 4000 });
-    geo = { 
-      country: data.country_name || 'Unknown', 
-      city: data.city || 'Unknown', 
-      isp: data.org || 'Unknown' 
-    };
+    const { data } = await axios.get(`https://ipwho.is/${ip}`, { timeout: 4000 });
+    if (data.success) {
+      geo = { 
+        country: data.country || 'Unknown', 
+        city: data.city || 'Unknown', 
+        isp: data.connection?.isp || 'Unknown' 
+      };
+    }
   } catch (e) {}
 
-  // Store
   messages.push({
-    message: message.slice(0, 2000), 
-    ip, 
-    device: req.headers['user-agent'] || 'Unknown', 
-    fingerprint: fingerprint || {}, 
-    city: geo.city, 
-    country: geo.country, 
-    isp: geo.isp, 
+    message: message.slice(0, 2000), ip, device: req.headers['user-agent'] || 'Unknown', 
+    fingerprint: fingerprint || {}, city: geo.city, country: geo.country, isp: geo.isp, 
     time: new Date().toLocaleString('ar-DZ', { timeZone: 'Africa/Algiers' })
   });
 
@@ -144,15 +158,21 @@ app.get('/admin', (req, res) => {
   const token = req.query.token;
   const adminToken = process.env.ADMIN_TOKEN || '12345';
 
-  if (token !== adminToken) {
-    return res.status(401).send('Unauthorized');
-  }
+  if (token !== adminToken) return res.status(401).send('Unauthorized');
   
   const rows = messages.slice().reverse().map(m => {
     const fp = m.fingerprint || {};
-    const fpString = fp.screen ? 
-      `📱 ${fp.screen}<br>🎮 ${fp.gpu}<br>🧠 ${fp.cores} Cores | 🌍 ${fp.timezone} | 🗣️ ${fp.lang}<br>🖼️ Canvas: ${fp.canvas}` 
-      : 'No fingerprint data';
+    const deviceName = fp.exact_model || fp.inferred || 'Unknown';
+
+    const fpString = fp.screen ? `
+      📱 <b>الجهاز:</b> ${deviceName}<br>
+      🖥️ <b>الشاشة:</b> ${fp.screen}<br>
+      🎮 <b>المعالج:</b> ${fp.gpu}<br>
+      🧠 <b>الأنوية:</b> ${fp.cores} | 💾 <b>الذاكرة:</b> ${fp.memory} | 👆 <b>اللمس:</b> ${fp.touch}<br>
+      🌍 <b>المنطقة:</b> ${fp.timezone} | 🗣️ <b>اللغة:</b> ${fp.lang}<br>
+      ${fp.platform ? `🤖 <b>النظام:</b> ${fp.platform} ${fp.platform_version}<br>` : ''}
+      🖼️ <b>بصمة الكانفس:</b> ${fp.canvas}
+    ` : 'لا توجد بصمة';
 
     return `
     <div style="background:#1a1a1a;padding:16px;margin-bottom:12px;border-radius:12px;border: 1px solid #333;">
@@ -163,8 +183,8 @@ app.get('/admin', (req, res) => {
       <div style="color:#4ade80; margin-bottom:8px; font-weight:bold; direction: ltr;">
         📍 ${m.city}, ${m.country} | 🌐 ${m.isp}
       </div>
-      <div style="background:#111; padding:10px; border-radius:8px; color:#aaa; font-size:12px; margin-bottom:12px; direction: ltr; line-height: 1.6;">
-        <b>User-Agent:</b> ${m.device}<br>
+      <div style="background:#111; padding:10px; border-radius:8px; color:#aaa; font-size:12px; margin-bottom:12px; direction: ltr; text-align: left; line-height: 1.6;">
+        <b>User-Agent:</b> ${m.device}<br><br>
         <b>Fingerprint:</b><br>${fpString}
       </div>
       <div style="background:#222; padding:12px; border-radius:8px; color:#eee; font-size:15px; direction: rtl; text-align: right; word-wrap: break-word;">
@@ -176,11 +196,7 @@ app.get('/admin', (req, res) => {
   res.send(`
     <!DOCTYPE html>
     <html dir="rtl">
-    <head>
-      <meta charset="UTF-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>لوحة التحكم</title>
-    </head>
+    <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>لوحة التحكم</title></head>
     <body style="background:#111;color:#eee;padding:16px;font-family:sans-serif; margin:0;">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:20px;">
         <h2 style="margin:0;">صيد الرسائل (${messages.length})</h2>
